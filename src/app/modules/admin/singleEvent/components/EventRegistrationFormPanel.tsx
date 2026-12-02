@@ -15,8 +15,8 @@ import { useDeleteEventFormFieldGroup } from "../../forms/hooks/useDeleteEventFo
 import { Button, EditorShell, FilterBar } from "@ui/components";
 import { FIELD_TYPES, type FieldType } from "@shared/constants/fieldTypes";
 import { useMediaQuery } from "@helpers/ui";
-import { slugKey } from "@helpers/normalize";
-import { clampInt, uniqueKey } from "@helpers/logic";
+import { formFieldKeyFromLabel } from "@helpers/normalize";
+import { clampInt } from "@helpers/logic";
 import {
   optionsToText,
   sortFromDB,
@@ -187,11 +187,6 @@ export function EventRegistrationFormPanel(props: Props) {
     }
     return s;
   }, [draft]);
-
-  function buildKeyFromLabel(label: string) {
-    const base = slugKey(label);
-    return uniqueKey(base, existingKeys);
-  }
 
   function buildOptions(fieldType: FieldType, optionsText: string) {
     if (fieldType === "select") return parseOptionsLines(optionsText);
@@ -470,7 +465,7 @@ export function EventRegistrationFormPanel(props: Props) {
       const created = await create.createEventFormField({
         eventId: event.id,
         label,
-        fieldKey: buildKeyFromLabel(label),
+        fieldKey: formFieldKeyFromLabel(label, existingKeys),
         fieldType: editing.fieldType,
         groupId: editing.groupId ?? null,
         isRequired: editing.isRequired,
