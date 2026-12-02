@@ -1,4 +1,4 @@
-import { getFirst } from "./logic";
+import { getFirst, uniqueKey } from "./logic";
 
 /* ============================================================
    FILE / EXPORT HELPERS
@@ -107,6 +107,19 @@ export function slugKey(value: string) {
     .replace(/[^a-z0-9]+/g, "_")
     .replace(/^_+|_+$/g, "")
     .replace(/__+/g, "_");
+}
+
+export function formFieldKeyFromLabel(label: string, existing: Set<string>) {
+  const slug = slugKey(label);
+  const base = /^\d/.test(slug) ? `champ_${slug}` : slug;
+  const maxLength = 100;
+  let stem = base.slice(0, maxLength);
+  let key = uniqueKey(stem, existing);
+  while (key.length > maxLength) {
+    stem = stem.slice(0, stem.length - (key.length - maxLength));
+    key = uniqueKey(stem, existing);
+  }
+  return key;
 }
 
 /**
