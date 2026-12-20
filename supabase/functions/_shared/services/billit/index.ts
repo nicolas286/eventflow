@@ -195,82 +195,27 @@ function formatVatPercent(
     );
 }
 
-function hasBuyerPeppolData(
-  billing: Record<
-    string,
-    unknown
-  >,
-): boolean {
-  const legalName = clean(
-    billing.legalName,
-  );
-
-  const countryCode = clean(
-    billing.countryCode,
-  );
-
-  const vatCountryCode = clean(
-    billing.vatCountryCode,
-  );
-
-  const vatNumber = clean(
-    billing.vatNumber,
-  );
-
-  return Boolean(
-    legalName &&
-      countryCode &&
-      vatCountryCode &&
-      vatNumber,
-  );
+// Peppol 0208 is the BCE number. Keep leading zeros and reserve BE for VAT.
+function belgianEndpoint(value: string): string {
+  const raw = value.replace(/\s+/g, "").replace(/^0208:/, "").replace(/^BE/i, "");
+  const digits = /^\d{4}\.\d{3}\.\d{3}$/.test(raw) ? raw.replaceAll(".", "") : raw;
+  if (!/^[01]\d{9}$/.test(digits)) return "";
+  const check = 97 - Number(digits.slice(0, 8)) % 97;
+  return check === Number(digits.slice(8)) ? digits : "";
 }
 
-function normalizeVatNumber(
-  countryCode: string,
-  vatNumber: string,
-): string {
-  const normalizedCountry = countryCode
-    .replace(
-      /\s+/g,
-      "",
-    )
-    .toUpperCase();
-
-  const normalizedNumber = vatNumber
-    .replace(
-      /\s+/g,
-      "",
-    )
-    .replace(
-      new RegExp(
-        `^${normalizedCountry}`,
-        "i",
-      ),
-      "",
-    );
-
-  if (
-    !normalizedCountry ||
-    !normalizedNumber
-  ) {
-    return "";
+function buyerPeppolIdentity(billing: Record<string, unknown>) {
+  const country = clean(billing.vatCountryCode).toUpperCase();
+  const number = clean(billing.vatNumber);
+  if (!country || !number) return { error: "BILLIT_BUYER_VAT_MISSING" };
+  if (!clean(billing.legalName) || !clean(billing.countryCode)) {
+    return { error: "BILLIT_BUYER_IDENTITY_MISSING" };
   }
-
-  return `${normalizedCountry}${normalizedNumber}`;
-}
-
-function normalizeEndpointId(
-  value: string,
-): string {
-  return value
-    .replace(
-      /^0208:/,
-      "",
-    )
-    .replace(
-      /\s+/g,
-      "",
-    );
+  // This UBL template only supports the Belgian enterprise scheme.
+  if (country !== "BE") return { error: "BILLIT_BUYER_SCHEME_UNSUPPORTED" };
+  const endpoint = belgianEndpoint(number);
+  if (!endpoint) return { error: "BILLIT_BUYER_ENDPOINT_INVALID" };
+  return { endpoint };
 }
 
 function buildUblInvoice(
@@ -279,6 +224,7 @@ function buildUblInvoice(
     unknown
   >,
   seller: SellerConfig,
+  buyerEndpointId: string,
 ): string {
   const snapshot = invoice.billing_snapshot as {
     billing?: Record<
@@ -292,12 +238,6 @@ function buildUblInvoice(
 
   const sellerVat = clean(
     seller.vat,
-  );
-
-  const sellerEndpointId = normalizeEndpointId(
-    clean(
-      seller.endpointId,
-    ),
   );
 
   const buyerName = clean(
@@ -324,24 +264,7 @@ function buildUblInvoice(
     billing.postalCode,
   );
 
-  const buyerVatCountry = clean(
-    billing.vatCountryCode,
-  );
-
-  const buyerVatNumber = clean(
-    billing.vatNumber,
-  );
-
-  const buyerVat = normalizeVatNumber(
-    buyerVatCountry,
-    buyerVatNumber,
-  );
-
-  const buyerEndpointId = buyerVat
-    ? normalizeEndpointId(
-      buyerVat,
-    )
-    : "";
+  const buyerVat = buyerEndpointId ? `BE${buyerEndpointId}` : "";
 
   const currency = clean(
     invoice.currency,
@@ -422,7 +345,7 @@ function buildUblInvoice(
   <cac:AccountingSupplierParty>
     <cac:Party>
       <cbc:EndpointID schemeID="0208">${
-    escapeXml(sellerEndpointId)
+    escapeXml(seller.endpointId)
   }</cbc:EndpointID>
 
       <cac:PartyName>
@@ -588,7 +511,6 @@ async function updatePeppolStatus(
 
     providerMessageId?: string | null;
 
-    errorMessage?: string | null;
     errorCode?: string | null;
   },
   logger: Logger,
@@ -634,6 +556,8 @@ async function updatePeppolStatus(
       invoiceId,
 
       status: input.status,
+
+      code: input.errorCode,
     },
   );
 }
@@ -679,7 +603,9 @@ export async function sendInvoiceToBillit(
         p_invoice_id: invoiceId,
         p_claim_token: delivery.claimToken,
         p_status: "failed",
-        p_error_code: "BILLIT_PREPARATION_FAILED",
+        p_error_code: result.data.error === "BILLIT_SELLER_ENDPOINT_INVALID"
+          ? "BILLIT_SELLER_ENDPOINT_INVALID"
+          : "BILLIT_PREPARATION_FAILED",
       });
     }
     return result;
@@ -746,11 +672,7 @@ async function sendClaimedInvoiceToBillit(
       "BE",
     ),
 
-    endpointId: clean(
-      Deno.env.get(
-        "BILLIT_SELLER_ENDPOINT_ID",
-      ),
-    ),
+    endpointId: belgianEndpoint(clean(Deno.env.get("BILLIT_SELLER_ENDPOINT_ID"))),
 
     street: clean(
       Deno.env.get(
@@ -1003,14 +925,9 @@ async function sendClaimedInvoiceToBillit(
   const billing = snapshot?.billing ??
     {};
 
-  const buyerPeppolDataOk = hasBuyerPeppolData(
-    billing,
-  );
-
-  const ublXml = buildUblInvoice(
-    invoice,
-    seller,
-  );
+  const buyer = buyerPeppolIdentity(billing);
+  const buyerPeppolDataOk = Boolean(buyer.endpoint);
+  const ublXml = buildUblInvoice(invoice, seller, buyer.endpoint ?? "");
 
   logger.info(
     "ubl_built",
@@ -1129,9 +1046,6 @@ async function sendClaimedInvoiceToBillit(
       {
         status: "skipped",
         errorCode: "BILLIT_NOT_CONFIGURED",
-
-        errorMessage:
-          "Billit not configured (missing BILLIT_API_KEY or BILLIT_PARTY_ID)",
       },
       logger,
       delivery.claimToken,
@@ -1149,64 +1063,24 @@ async function sendClaimedInvoiceToBillit(
     );
   }
 
-  if (
-    !buyerPeppolDataOk
-  ) {
-    logger.info(
-      "buyer_peppol_data_missing",
-      {
-        invoiceId,
+  if (buyer.error) {
+    logger.info("buyer_peppol_unavailable", { invoiceId, code: buyer.error });
+    await updatePeppolStatus(admin, invoiceId, {
+      status: "skipped",
+      errorCode: buyer.error,
+    }, logger, delivery.claimToken);
+    return json({
+      ok: true,
+      skipped: true,
+      reason: buyer.error.endsWith("_MISSING")
+        ? "missing_buyer_peppol_data"
+        : "invalid_buyer_peppol_endpoint",
+      code: buyer.error,
+    }, 200);
+  }
 
-        hasLegalName: Boolean(
-          clean(
-            billing.legalName,
-          ),
-        ),
-
-        hasCountryCode: Boolean(
-          clean(
-            billing.countryCode,
-          ),
-        ),
-
-        hasVatCountryCode: Boolean(
-          clean(
-            billing.vatCountryCode,
-          ),
-        ),
-
-        hasVatNumber: Boolean(
-          clean(
-            billing.vatNumber,
-          ),
-        ),
-      },
-    );
-
-    await updatePeppolStatus(
-      admin,
-      invoiceId,
-      {
-        status: "skipped",
-        errorCode: "BILLIT_NOT_APPLICABLE",
-
-        errorMessage:
-          "Peppol not applicable (missing buyer legal/VAT/address data)",
-      },
-      logger,
-      delivery.claimToken,
-    );
-
-    return json(
-      {
-        ok: true,
-
-        skipped: true,
-
-        reason: "missing_buyer_peppol_data",
-      },
-      200,
-    );
+  if (!seller.endpointId) {
+    return json({ ok: false, error: "BILLIT_SELLER_ENDPOINT_INVALID" }, 500);
   }
 
   if (
@@ -1278,8 +1152,6 @@ async function sendClaimedInvoiceToBillit(
       invoiceNumber: invoice.number,
 
       endpoint: billitEndpoint,
-
-      partyId: billitPartyId,
     },
   );
 
@@ -1314,130 +1186,35 @@ async function sendClaimedInvoiceToBillit(
       () => "",
     );
 
-  logger.info(
-    "billit_response_received",
-    {
-      invoiceId,
+  logger.info("billit_response_received", { invoiceId, status: response.status });
 
-      status: response.status,
-
-      statusText: response.statusText,
-
-      responseBody: safeStr(
-        responseText,
-        1000,
-      ),
-    },
-  );
-
-  if (
-    !response.ok
-  ) {
-    const customerDoesNotSupportPeppol = responseText.includes(
-      "TheCustomerDoesNotSupportPeppolForType",
-    );
-
-    if (
-      customerDoesNotSupportPeppol
-    ) {
-      logger.info(
-        "customer_not_on_peppol",
-        {
-          invoiceId,
-
-          billitStatus: response.status,
-        },
-      );
-
-      await updatePeppolStatus(
-        admin,
-        invoiceId,
-        {
-          status: "skipped",
-          errorCode: "BILLIT_NOT_APPLICABLE",
-
-          errorMessage: safeStr(
-            responseText,
-            500,
-          ),
-        },
-        logger,
-        delivery.claimToken,
-      );
-
-      return json(
-        {
-          ok: true,
-
-          skipped: true,
-
-          reason: "customer_does_not_support_peppol_invoice",
-
-          billitStatus: response.status,
-
-          body: safeStr(
-            responseText,
-            1000,
-          ),
-        },
-        200,
-      );
+  if (!response.ok) {
+    // A timeout or server error can hide a successful delivery.
+    const ambiguous = response.status >= 500 || response.status === 408;
+    if (!ambiguous && responseText.includes("TheCustomerDoesNotSupportPeppolForType")) {
+      await updatePeppolStatus(admin, invoiceId, {
+        status: "skipped",
+        errorCode: "BILLIT_PEPPOL_INVOICE_UNSUPPORTED",
+      }, logger, delivery.claimToken);
+      return json({
+        ok: true,
+        skipped: true,
+        reason: "customer_does_not_support_peppol_invoice",
+        billitStatus: response.status,
+      }, 200);
     }
 
-    logger.error(
-      "billit_send_failed",
-      {
-        invoiceId,
-
-        status: response.status,
-
-        statusText: response.statusText,
-
-        body: safeStr(
-          responseText,
-          1000,
-        ),
-      },
-    );
-
-    await updatePeppolStatus(
-      admin,
-      invoiceId,
-      {
-        status: "failed",
-        errorCode: response.status >= 500 || response.status === 408
-          ? "BILLIT_DELIVERY_UNKNOWN"
-          : "BILLIT_SEND_FAILED",
-
-        errorMessage: safeStr(
-          responseText ||
-            `HTTP ${response.status}`,
-          500,
-        ),
-      },
-      logger,
-      delivery.claimToken,
-    );
-
-    return json(
-      {
-        ok: false,
-
-        error: response.status >= 500 || response.status === 408
-          ? "BILLIT_DELIVERY_UNKNOWN"
-          : "billit_send_failed",
-
-        status: response.status,
-
-        statusText: response.statusText,
-
-        body: safeStr(
-          responseText,
-          1000,
-        ),
-      },
-      502,
-    );
+    const code = ambiguous ? "BILLIT_DELIVERY_UNKNOWN" : "BILLIT_SEND_FAILED";
+    logger.error("billit_send_failed", { invoiceId, status: response.status, code });
+    await updatePeppolStatus(admin, invoiceId, {
+      status: "failed",
+      errorCode: code,
+    }, logger, delivery.claimToken);
+    return json({
+      ok: false,
+      error: ambiguous ? code : "billit_send_failed",
+      status: response.status,
+    }, 502);
   }
 
   let payload: Record<
@@ -1471,8 +1248,6 @@ async function sendClaimedInvoiceToBillit(
       status: "sent",
 
       providerMessageId,
-
-      errorMessage: null,
     },
     logger,
     delivery.claimToken,
