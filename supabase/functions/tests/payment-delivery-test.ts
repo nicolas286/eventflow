@@ -6,6 +6,7 @@ import {
 } from "../_shared/services/order-confirmation/index.ts";
 import { sendInvoiceToBillit } from "../_shared/services/billit/index.ts";
 import { startSubscription } from "../subscriptions/start.ts";
+import { deliverPendingManualSubscriptionInvoices } from "../workers/manual-invoice-delivery.ts";
 
 const orderId = "a6100000-0000-4000-8000-000000000001";
 const orgId = "a6100000-0000-4000-8000-000000000002";
@@ -43,9 +44,9 @@ async function fixture(run: () => Promise<void>, production = false) {
     BILLIT_PARTY_ID: "fixture-party",
     BILLIT_BASE_URL: "https://billit.example.test",
     BILLIT_SELLER_NAME: "Fixture seller",
-    BILLIT_SELLER_VAT: "BE0123456789",
+    BILLIT_SELLER_VAT: "BE0123456749",
     BILLIT_SELLER_COUNTRY: "BE",
-    BILLIT_SELLER_ENDPOINT_ID: "0123456789",
+    BILLIT_SELLER_ENDPOINT_ID: "0123456749",
     BILLIT_SELLER_STREET: "Test 1",
     BILLIT_SELLER_CITY: "Brussels",
     BILLIT_SELLER_POSTAL_CODE: "1000",
@@ -156,12 +157,17 @@ function billingFixture(
     networkFailure?: boolean;
     missingPdf?: boolean;
     concurrent?: boolean;
+    vatCountryCode?: string | null;
+    vatNumber?: string | null;
+    legalName?: string;
+    billitStatus?: number;
   } = {},
 ) {
   let invoiceCreations = 0;
   let deliveryState = "not_sent";
   let deliveryError: string | null = null;
   let sends = 0;
+  const documents: string[] = [];
   let pdfPath: string | null = options.missingPdf
     ? null
     : "fixture/invoice.pdf";
@@ -185,10 +191,10 @@ function billingFixture(
     payment_reference: "E-2026-000042",
     billing_snapshot: {
       billing: {
-        legalName: "Synthetic buyer",
+        legalName: options.legalName ?? "Synthetic buyer",
         countryCode: "BE",
-        vatCountryCode: "BE",
-        vatNumber: "0123456789",
+        vatCountryCode: options.vatCountryCode === undefined ? "BE" : options.vatCountryCode,
+        vatNumber: options.vatNumber === undefined ? "1234567894" : options.vatNumber,
         addressLine1: "Test 1",
         postalCode: "1000",
         city: "Brussels",
@@ -269,6 +275,13 @@ function billingFixture(
       path === "/v1/peppol/sendxml"
     ) {
       sends++;
+      documents.push(JSON.parse(String(init?.body)).XML);
+      if (options.billitStatus) {
+        return Promise.resolve(Response.json({
+          Code: "TheCustomerDoesNotSupportPeppolForType_0",
+          Description: "synthetic-private-provider-response",
+        }, { status: options.billitStatus }));
+      }
       if (options.networkFailure) {
         return Promise.reject(new Error("synthetic transport failure"));
       }
@@ -284,12 +297,85 @@ function billingFixture(
     throw new Error(`Unexpected request: ${path}`);
   };
   return {
+    documents,
     stats: () => ({ sends, invoiceCreations, pdfWrites, completions }),
     skipBillit: () => {
       deliveryState = "sent";
     },
   };
 }
+
+Deno.test("Billit UBL keeps BE in VAT and only the ten enterprise digits in each 0208 endpoint", () =>
+  fixture(async () => {
+    Deno.env.set("BILLIT_SELLER_ENDPOINT_ID", "0208:BE0123456749");
+    for (const [vatNumber, digits] of [
+      ["BE1234567894", "1234567894"],
+      ["be 1234.567.894", "1234567894"],
+      ["0123456749", "0123456749"],
+    ]) {
+      const mock = billingFixture({ vatNumber, concurrent: true });
+      const admin = createClient(Deno.env.get("SUPABASE_URL")!, "fixture-service");
+      await sendInvoiceToBillit(admin, invoiceId);
+      assertEquals(mock.documents.length, 1);
+      const xml = mock.documents[0];
+      assertEquals(xml.match(/<cbc:EndpointID[^>]*>[^<]+/g), [
+        '<cbc:EndpointID schemeID="0208">0123456749',
+        `<cbc:EndpointID schemeID="0208">${digits}`,
+      ]);
+      const buyer = xml.split("<cac:AccountingCustomerParty>")[1];
+      assertEquals(buyer.includes(`<cbc:CompanyID>BE${digits}</cbc:CompanyID>`), true);
+      assertEquals(mock.stats().completions, [{ status: "sent", code: null }]);
+    }
+  }, true));
+
+Deno.test("missing or unusable 0208 identities never reach Billit or cancel the subscription", () =>
+  fixture(async () => {
+    for (const [input, code] of [
+      [{ vatNumber: null, vatCountryCode: null }, "BILLIT_BUYER_VAT_MISSING"],
+      [{ legalName: " " }, "BILLIT_BUYER_IDENTITY_MISSING"],
+      [{ vatNumber: "BE1234567895" }, "BILLIT_BUYER_ENDPOINT_INVALID"],
+      [{ vatNumber: "BE1234567894x" }, "BILLIT_BUYER_ENDPOINT_INVALID"],
+      [{ vatCountryCode: "FR", vatNumber: "FR1234567894" }, "BILLIT_BUYER_SCHEME_UNSUPPORTED"],
+    ] as const) {
+      const mock = billingFixture(input);
+      const response = await startSubscription(startRequest());
+      assertEquals(response.status, 200);
+      assertEquals(mock.stats().sends, 0);
+      assertEquals(mock.stats().completions, [{ status: "skipped", code }]);
+    }
+  }, true));
+
+Deno.test("invalid seller endpoint is a configuration failure before any provider call", () =>
+  fixture(async () => {
+    Deno.env.set("BILLIT_SELLER_ENDPOINT_ID", "0208:0123456748");
+    const mock = billingFixture();
+    const response = await startSubscription(startRequest());
+    assertEquals((await response.json()).warnings, ["BILLIT_SEND_PENDING"]);
+    assertEquals(mock.stats().sends, 0);
+    assertEquals(mock.stats().completions, [
+      { status: "failed", code: "BILLIT_SELLER_ENDPOINT_INVALID" },
+    ]);
+  }, true));
+
+Deno.test("Billit unsupported invoice is distinct from missing buyer data and ambiguous delivery", () =>
+  fixture(async () => {
+    const mock = billingFixture({ billitStatus: 400 });
+    const admin = createClient(Deno.env.get("SUPABASE_URL")!, "fixture-service");
+    const result = await sendInvoiceToBillit(admin, invoiceId);
+    assertEquals(JSON.stringify(result).includes("synthetic-private-provider-response"), false);
+    assertEquals(mock.stats().sends, 1);
+    assertEquals(mock.stats().completions, [
+      { status: "skipped", code: "BILLIT_PEPPOL_INVOICE_UNSUPPORTED" },
+    ]);
+    for (const billitStatus of [408, 503]) {
+      const ambiguous = billingFixture({ billitStatus });
+      const client = createClient(Deno.env.get("SUPABASE_URL")!, "fixture-service");
+      await sendInvoiceToBillit(client, invoiceId);
+      const retry = await sendInvoiceToBillit(client, invoiceId);
+      assertEquals(retry.data.reason, "review_required");
+      assertEquals(ambiguous.stats().sends, 1);
+    }
+  }, true));
 
 Deno.test("subscription remains successful after Billit failure and reused invoice retries once without duplicate sent delivery", () =>
   fixture(async () => {
@@ -353,6 +439,25 @@ Deno.test("missing invoice PDF retries after a rejected promise on the reused su
     assertEquals(fixture.stats().pdfWrites, 2); // client and accounting PDFs
     await startSubscription(startRequest());
     assertEquals(fixture.stats().pdfWrites, 2);
+  }));
+
+Deno.test("manual invoice worker selects only unsent invoices and never calls Billit on staging", () =>
+  fixture(async () => {
+    const calls: string[] = [];
+    globalThis.fetch = (input) => {
+      const url = new URL(String(input));
+      calls.push(url.pathname);
+      if (url.pathname !== "/rest/v1/invoices") throw new Error("Unexpected request");
+      if (url.searchParams.get("select") === "pdf_path") {
+        return Promise.resolve(Response.json({ pdf_path: "fixture/invoice.pdf" }));
+      }
+      assertEquals(url.searchParams.get("invoice_peppol.status"), "eq.not_sent");
+      assertEquals(url.searchParams.get("provider"), "eq.manual");
+      return Promise.resolve(Response.json([{ id: invoiceId }]));
+    };
+    const admin = createClient(Deno.env.get("SUPABASE_URL")!, "fixture-service");
+    assertEquals(await deliverPendingManualSubscriptionInvoices(admin, logger), 1);
+    assertEquals(calls, ["/rest/v1/invoices", "/rest/v1/invoices"]);
   }));
 
 Deno.test("staging still refuses Billit before claiming or transmitting any invoice", () =>
