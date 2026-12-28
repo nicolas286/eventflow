@@ -4,7 +4,7 @@
 
 ## Décisions
 
-- Contrats front/API dans `/shared/schemas`, Zod `4.3.6`, types déduits et limites, sans dépendance React/Deno/Supabase.
+- Contrats front/API dans `/shared/schemas`, Zod `4.6.6`, types déduits et limites, sans dépendance React/Deno/Supabase.
 - API `orders`, `subscriptions`, `accounts`, `invoices`, `workers` ; création de commande via `POST`.
 - Migration directe : **aucune ancienne route conservée comme adaptateur**.
 - E-mails, PDF et Billit internes ; rappels via worker protégé.

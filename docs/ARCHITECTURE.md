@@ -5,7 +5,7 @@
 Un dépôt contient trois surfaces d'exécution : navigateur React, Edge Functions Deno/Supabase et fonction Netlify Node pour le partage. Il utilise npm et `package-lock.json`, sans découpage actuel en packages npm workspaces.
 
 ```text
-shared/schemas/         # contrats front/API, Zod 4.3.6
+shared/schemas/         # contrats front/API, Zod 4.6.6
 src/
   app/
     routes/ layouts/ providers/

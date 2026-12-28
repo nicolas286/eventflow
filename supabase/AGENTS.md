@@ -7,7 +7,7 @@ Hérite de [../AGENTS.md](../AGENTS.md). Lire les fiches [sécurité](../docs/ag
 - PostgreSQL : contraintes, relations, RLS, grants, opérations atomiques et invariants persistants.
 - Edge Functions Deno : transport HTTP, validation, autorisation, orchestration et prestataires.
 - `functions/_shared` : briques réellement partagées ; le code propre à un endpoint reste à proximité.
-- `shared/schemas` à la racine : contrats front/API Zod 4.3.6, indépendants de React/Deno/Supabase ; taille HTTP bornée avant parsing puis validation serveur.
+- `shared/schemas` à la racine : contrats front/API Zod 4.6.6, indépendants de React/Deno/Supabase ; taille HTTP bornée avant parsing puis validation serveur.
 - Endpoints par domaine : `orders`, `subscriptions`, `accounts`, `invoices`, `workers`. E-mails, PDF et Billit dans `_shared/services` ; ne pas recréer leurs anciennes Edge Functions.
 
 Viser des handlers minces lors des extractions, sans imposer l'arborescence backend de Nexora. Le code historique n'est pas uniformément typé ou découpé.
