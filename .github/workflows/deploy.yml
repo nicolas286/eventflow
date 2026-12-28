@@ -11,8 +11,85 @@ jobs:
     with:
       target: staging
     secrets: inherit
-  production:
+  production-scope:
     if: github.ref == 'refs/heads/main' && vars.PRODUCTION_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: node scripts/deployment/rpc-release.mjs
+      - name: Verify the isolated RPC release locally
+        if: steps.plan.outputs.mode == 'rpc'
+        uses: supabase/setup-cli@v1
+        with:
+          version: 2.84.2
+      - name: Rebuild main and run SQL regressions before production
+        if: steps.plan.outputs.mode == 'rpc'
+        run: |
+          set -euo pipefail
+          supabase db start
+          for sql_file in tests/database/*.sql; do
+            docker exec -i supabase_db_eventflow-front psql -U postgres -d postgres -v ON_ERROR_STOP=1 < "$sql_file"
+          done
+      - name: Stop the verification database
+        if: always() && steps.plan.outputs.mode == 'rpc'
+        run: supabase stop --no-backup
+
+  production-rpc:
+    needs: production-scope
+    if: needs.production-scope.outputs.mode == 'rpc'
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: eventflow-deployment-production
+      cancel-in-progress: false
+    env:
+      SUPABASE_PROJECT_REF: ${{ vars.SUPABASE_PROJECT_REF }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify the production destination and exact SQL release
+        env:
+          BEFORE: ${{ github.event.before }}
+          APP_ENV: production
+          NETLIFY_SITE_ID: ${{ vars.NETLIFY_SITE_ID }}
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+          VITE_PUBLIC_BASE_URL: ${{ vars.PUBLIC_BASE_URL }}
+          PUBLIC_BASE_URL: ${{ vars.PUBLIC_BASE_URL }}
+        run: |
+          node scripts/deployment/check-target.mjs production
+          node scripts/deployment/rpc-release.mjs
+          test -s "$RUNNER_TEMP/rpc-before.sql"
+      - uses: supabase/setup-cli@v1
+        with:
+          version: 2.84.2
+      - name: Apply only the reviewed RPC permissions and verify the result
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          set -euo pipefail
+          supabase link --project-ref "$SUPABASE_PROJECT_REF"
+          supabase db query --linked --file scripts/deployment/verify-stripe-onboarding.production.sql
+          supabase db push --linked --dry-run
+          supabase db query --linked --file "$RUNNER_TEMP/rpc-before.sql"
+          test "$(git ls-remote origin "$GITHUB_REF" | cut -f1)" = "$GITHUB_SHA"
+          supabase db push --linked --yes
+          supabase db query --linked --file "$RUNNER_TEMP/rpc-after.sql"
+          supabase db query --linked --file tests/database/internal_execution.sql
+          supabase db query --linked --file scripts/deployment/verify-stripe-onboarding.production.sql
+
+  production:
+    needs: production-scope
+    if: needs.production-scope.outputs.mode == 'full'
     uses: ./.github/workflows/deploy-environment.yml
     with:
       target: production
