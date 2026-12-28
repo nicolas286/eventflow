@@ -11,10 +11,11 @@ const paths = [
   'docs/security/rollback_internal_execution.sql',
   'tests/database/internal_execution.sql', 'tests/database/internal_execution_regressions.sql',
 ];
-const content = () => readFileSync(migration, 'utf8').replaceAll('\r\n', '\n');
+const content = () => readFileSync(migration, 'utf8');
 
 test('only the reviewed RPC release can select SQL-only delivery', () => {
   assert.equal(releaseMode(base, paths, content), 'rpc');
+  assert.equal(releaseMode(base, paths, () => content().replace(/\r?\n/g, '\r\n')), 'rpc');
   assert.equal(releaseMode(base, ['src/app.tsx'], content), 'full');
   assert.equal(releaseMode(base, ['supabase/migrations/other.sql'], content), 'full');
   assert.throws(() => releaseMode(base, paths, () => content() + 'SELECT 1;'), /contents/);

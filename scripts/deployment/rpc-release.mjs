@@ -23,7 +23,7 @@ export function releaseMode(before, files, readMigration) {
   if (before !== base || files.length !== allowed.size || !files.every(file => allowed.has(file))) {
     throw new Error('Review the base and complete file set of the RPC release');
   }
-  const digest = createHash('sha256').update(readMigration()).digest('hex');
+  const digest = createHash('sha256').update(readMigration().replaceAll('\r\n', '\n')).digest('hex');
   if (digest !== '77603cbdaa1b90562e92e2e8d5ab7ec8d7817fbfed383d9ad2d192c29ff1ecd5') {
     throw new Error('Unexpected RPC migration contents');
   }
@@ -59,7 +59,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const git = (...args) => execFileSync('git', args, { encoding: 'utf8' });
   git('merge-base', '--is-ancestor', BEFORE, GITHUB_SHA);
   const files = git('diff', '--name-only', '--no-renames', '-z', BEFORE, GITHUB_SHA, '--').split('\0').filter(Boolean);
-  const mode = releaseMode(BEFORE, files, () => readFileSync(migration));
+  const mode = releaseMode(BEFORE, files, () => readFileSync(migration, 'utf8'));
   if (mode === 'rpc') {
     const migrations = readdirSync('supabase/migrations');
     writeFileSync(join(RUNNER_TEMP, 'rpc-before.sql'), historyCheck(migrations, false));
