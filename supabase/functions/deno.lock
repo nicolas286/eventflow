@@ -1,12 +1,12 @@
 {
   "version": "5",
   "specifiers": {
-    "jsr:@std/assert@^1.0.14": "1.0.19",
+    "jsr:@std/assert@1.0.19": "1.0.19",
     "jsr:@std/internal@^1.0.12": "1.0.14",
     "npm:@supabase/supabase-js@2.75.0": "2.75.0",
     "npm:pngjs@5.0.0": "5.0.0",
-    "npm:zod@*": "4.3.6",
-    "npm:zod@4.3.6": "4.3.6"
+    "npm:zod@*": "4.6.6",
+    "npm:zod@4.6.6": "4.6.6"
   },
   "jsr": {
     "@std/assert@1.0.19": {
@@ -104,11 +104,11 @@
         "webidl-conversions"
       ]
     },
-    "ws@8.21.3": {
-      "integrity": "sha512-201TZ/kPWxoPr/OKWjquZR1SWKXcvxdH+e1xrx89b3YbmzLMFCLfnaG1HFIgWzJOEWZ7MvpK++odZufgYR50Rw=="
+    "ws@8.23.2": {
+      "integrity": "sha512-k8Zc7HsqpROHbKpQHKLrwhmxCjtQjinQaM0+9KTmMvwl+kKvLKS3DZWvJYcBVcc1bRX0lo9T0zgVwmmclQ9V7g=="
     },
-    "zod@4.3.6": {
-      "integrity": "sha512-rftlrkhHZOcjDwkGlnUtZZkvaPHCsDATp4pGpuOOMDaTdDDXF91wuVDJoWoPsKX/3YPQ5fHuF3STjcYyKr+Qhg=="
+    "zod@4.6.6": {
+      "integrity": "sha512-4UmzQUF5fxvfcYHlbjBmejU+w+hbDnWFx4aS8kBx7nPBHcO2SqPbpAG8snbdg+Xse4pRefR98hgjFgIMCI/UhA=="
     }
   },
   "redirects": {
@@ -145,10 +145,10 @@
   },
   "workspace": {
     "dependencies": [
-      "jsr:@std/assert@^1.0.14",
+      "jsr:@std/assert@1.0.19",
       "npm:@supabase/supabase-js@2.75.0",
       "npm:pngjs@5.0.0",
-      "npm:zod@4.3.6"
+      "npm:zod@4.6.6"
     ]
   }
 }
