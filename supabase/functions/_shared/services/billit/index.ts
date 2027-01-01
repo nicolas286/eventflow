@@ -2,6 +2,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { runInBackground } from "../../app/background.ts";
 import { generateInvoicePdf } from "../invoice-pdf/index.ts";
 import { assertBillitEnabled } from "../../environment-safety.ts";
+import { hasVerifiedTestPayment, isTestInvoiceSeries } from "../invoice-test-mode.ts";
 import { createConsoleLogger } from "../../modules/logger/mod.ts";
 function json(data: Record<string, unknown>, status: number) {
   return {
@@ -37,7 +38,7 @@ type Logger = {
   ) => void;
 };
 
-type SellerConfig = {
+export type SellerConfig = {
   name: string;
 
   vat: string;
@@ -196,7 +197,7 @@ function formatVatPercent(
 }
 
 // Peppol 0208 is the BCE number. Keep leading zeros and reserve BE for VAT.
-function belgianEndpoint(value: string): string {
+export function belgianEndpoint(value: string): string {
   const raw = value.replace(/\s+/g, "").replace(/^0208:/, "").replace(/^BE/i, "");
   const digits = /^\d{4}\.\d{3}\.\d{3}$/.test(raw) ? raw.replaceAll(".", "") : raw;
   if (!/^[01]\d{9}$/.test(digits)) return "";
@@ -204,7 +205,7 @@ function belgianEndpoint(value: string): string {
   return check === Number(digits.slice(8)) ? digits : "";
 }
 
-function buyerPeppolIdentity(billing: Record<string, unknown>) {
+export function buyerPeppolIdentity(billing: Record<string, unknown>) {
   const country = clean(billing.vatCountryCode).toUpperCase();
   const number = clean(billing.vatNumber);
   if (!country || !number) return { error: "BILLIT_BUYER_VAT_MISSING" };
@@ -218,19 +219,29 @@ function buyerPeppolIdentity(billing: Record<string, unknown>) {
   return { endpoint };
 }
 
-function buildUblInvoice(
+export const CREDIT_VAT_NOTICE = "TVA à reverser à l'État dans la mesure où elle a été initialement déduite";
+
+export function brusselsDate(value: string): string {
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) throw new Error("INVALID_DOCUMENT_DATE");
+  return new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Brussels", year: "numeric", month: "2-digit", day: "2-digit" }).format(date);
+}
+
+export function buildUblInvoice(
   invoice: Record<
     string,
     unknown
   >,
   seller: SellerConfig,
   buyerEndpointId: string,
+  credit?: { originalNumber: string; originalIssuedAt: string },
 ): string {
   const snapshot = invoice.billing_snapshot as {
     billing?: Record<
       string,
       unknown
     >;
+    correction?: { originalNumber?: string; originalIssuedAt?: string; creditNumber?: string };
   } | null;
 
   const billing = snapshot?.billing ??
@@ -308,14 +319,13 @@ function buildUblInvoice(
     totalCents,
   );
 
-  const issueDate = isoDate(
-    invoice.issued_at as
-      | string
-      | null
-      | undefined,
-  );
+  const correction = snapshot?.correction;
+  const replacement = !credit && typeof correction?.originalNumber === "string" && /^[0-9]{4}-[0-9]{6}$/.test(correction.originalNumber) && typeof correction.creditNumber === "string" && /^NC-[0-9]{4}-[0-9]{6}$/.test(correction.creditNumber) && typeof correction.originalIssuedAt === "string";
+  const issueDate = credit || replacement
+    ? brusselsDate(String(invoice.issued_at))
+    : isoDate(invoice.issued_at as string | null | undefined);
 
-  const dueDate = isoDate(
+  const dueDate = replacement ? brusselsDate(String(invoice.due_at ?? invoice.issued_at)) : isoDate(
     (
       invoice.due_at ??
         invoice.paid_at ??
@@ -326,9 +336,11 @@ function buildUblInvoice(
       | undefined,
   );
 
+  const documentType = credit ? "CreditNote" : "Invoice";
+  const reference = credit ?? (replacement ? { originalNumber: correction!.originalNumber!, originalIssuedAt: correction!.originalIssuedAt! } : null);
   return `<?xml version="1.0" encoding="UTF-8"?>
-<Invoice
-  xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2"
+<${documentType}
+  xmlns="urn:oasis:names:specification:ubl:schema:xsd:${documentType}-2"
   xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2"
   xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">
 
@@ -337,10 +349,22 @@ function buildUblInvoice(
 
   <cbc:ID>${escapeXml(invoice.number)}</cbc:ID>
   <cbc:IssueDate>${issueDate}</cbc:IssueDate>
-  <cbc:DueDate>${dueDate}</cbc:DueDate>
-  <cbc:InvoiceTypeCode>380</cbc:InvoiceTypeCode>
+  ${credit ? `<cbc:CreditNoteTypeCode>381</cbc:CreditNoteTypeCode>
+  <cbc:Note>${escapeXml("Annulation intégrale pour erreur de numérotation. " + CREDIT_VAT_NOTICE)}</cbc:Note>` : `<cbc:DueDate>${dueDate}</cbc:DueDate>
+  <cbc:InvoiceTypeCode>380</cbc:InvoiceTypeCode>${replacement ? `
+  <cbc:Note>${escapeXml("Remplace la facture " + correction!.originalNumber + ", annulée par " + correction!.creditNumber + " pour erreur de numérotation.")}</cbc:Note>` : ""}`}
   <cbc:DocumentCurrencyCode>${escapeXml(currency)}</cbc:DocumentCurrencyCode>
   <cbc:BuyerReference>Eventflow Subscription</cbc:BuyerReference>
+  ${reference && typeof invoice.period_start === "string" && typeof invoice.period_end === "string" ? `<cac:InvoicePeriod>
+    <cbc:StartDate>${brusselsDate(invoice.period_start)}</cbc:StartDate>
+    <cbc:EndDate>${brusselsDate(invoice.period_end)}</cbc:EndDate>
+  </cac:InvoicePeriod>` : ""}
+  ${reference ? `<cac:BillingReference>
+    <cac:InvoiceDocumentReference>
+      <cbc:ID>${escapeXml(reference.originalNumber)}</cbc:ID>
+      <cbc:IssueDate>${brusselsDate(reference.originalIssuedAt)}</cbc:IssueDate>
+    </cac:InvoiceDocumentReference>
+  </cac:BillingReference>` : ""}
 
   <cac:AccountingSupplierParty>
     <cac:Party>
@@ -423,7 +447,7 @@ function buildUblInvoice(
     </cac:Party>
   </cac:AccountingCustomerParty>
 
-  <cac:PaymentMeans>
+  ${credit ? "" : `<cac:PaymentMeans>
     <cbc:PaymentMeansCode name="Credit transfer">30</cbc:PaymentMeansCode>
     <cbc:PaymentID>${
     escapeXml(invoice.payment_reference ?? `E-${invoice.number}`)
@@ -436,7 +460,7 @@ function buildUblInvoice(
 
   <cac:PaymentTerms>
     <cbc:Note>Paiement par virement dans les 14 jours.</cbc:Note>
-  </cac:PaymentTerms>
+  </cac:PaymentTerms>`}
 
   <cac:TaxTotal>
     <cbc:TaxAmount currencyID="${escapeXml(currency)}">${vat}</cbc:TaxAmount>
@@ -473,9 +497,9 @@ function buildUblInvoice(
   }">${total}</cbc:PayableAmount>
   </cac:LegalMonetaryTotal>
 
-  <cac:InvoiceLine>
+  <cac:${credit ? "CreditNoteLine" : "InvoiceLine"}>
     <cbc:ID>1</cbc:ID>
-    <cbc:InvoicedQuantity unitCode="C62">1</cbc:InvoicedQuantity>
+    <cbc:${credit ? "CreditedQuantity" : "InvoicedQuantity"} unitCode="C62">1</cbc:${credit ? "CreditedQuantity" : "InvoicedQuantity"}>
     <cbc:LineExtensionAmount currencyID="${
     escapeXml(currency)
   }">${subtotal}</cbc:LineExtensionAmount>
@@ -498,9 +522,9 @@ function buildUblInvoice(
     escapeXml(currency)
   }">${subtotal}</cbc:PriceAmount>
     </cac:Price>
-  </cac:InvoiceLine>
+  </cac:${credit ? "CreditNoteLine" : "InvoiceLine"}>
 
-</Invoice>`;
+</${documentType}>`;
 }
 
 async function updatePeppolStatus(
@@ -738,6 +762,8 @@ async function sendClaimedInvoiceToBillit(
               issued_at,
               paid_at,
               due_at,
+              period_start,
+              period_end,
               payment_reference,
               billing_snapshot,
               pdf_path
@@ -816,6 +842,19 @@ async function sendClaimedInvoiceToBillit(
       ),
     },
   );
+
+  if (isTestInvoiceSeries(invoice.number)) {
+    const verified = hasVerifiedTestPayment(invoice.billing_snapshot);
+    if (!debug && !dryRun) {
+      await updatePeppolStatus(admin, invoiceId, {
+        status: "skipped",
+        errorCode: verified ? "BILLIT_TEST_INVOICE" : "BILLIT_TEST_SERIES_METADATA_MISMATCH",
+      }, logger, delivery.claimToken);
+    }
+    return json({
+      ok: true, skipped: true, reason: verified ? "test_invoice" : "test_series_metadata_mismatch",
+    }, 200);
+  }
 
   const {
     data: peppolRow,

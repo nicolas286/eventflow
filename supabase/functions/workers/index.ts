@@ -13,6 +13,7 @@ import {
   runManual,
 } from "../_shared/services/order-reminders/index.ts";
 import { deliverPendingManualSubscriptionInvoices } from "./manual-invoice-delivery.ts";
+import { processInvoiceNumberingCorrection } from "./invoice-numbering-correction.ts";
 export const handleSendReminderMailRequest = createEdgeHandler(
   {
     name: "workers/reminders",
@@ -82,6 +83,12 @@ export const handleSendReminderMailRequest = createEdgeHandler(
       appBaseUrl: config.appBaseUrl,
       logger,
     });
+    try {
+      await processInvoiceNumberingCorrection(admin, logger);
+    } catch {
+      // A failure here must not interfere with ordinary renewal delivery.
+      logger.error("invoice_numbering_correction_unavailable", {});
+    }
     let manualInvoicesProcessed = 0;
     try {
       manualInvoicesProcessed = await deliverPendingManualSubscriptionInvoices(
