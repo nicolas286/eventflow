@@ -26,14 +26,14 @@ do $$
 declare token uuid; v jsonb; replacement uuid; yr int := extract(year from now() at time zone 'Europe/Brussels'); credit_no text := 'NC-'||yr||'-000042'; replacement_no text := yr||'-000003'; threshold timestamptz := now()+interval '1 minute';
 expected jsonb := '{"number":"2031-000123","currency":"EUR","subtotal_cents":10000,"vat_cents":2100,"total_cents":12100,"vat_rate":21,"issued_at":"2031-11-18 13:42:00+00","period_start":"2031-11-18 13:42:00+00","period_end":"2031-12-18 13:42:00+00","legal_name":"Synthetic Buyer"}';
 begin
-  update public.invoices set total_cents=12101 where number='2031-000123';
+  update public.invoices set subtotal_cents=10001,total_cents=12101 where number='2031-000123';
   begin
     perform public.queue_invoice_numbering_correction('94800000-0000-4000-8000-000000000003',expected,credit_no,replacement_no,threshold);
     raise exception 'accepted wrong total';
   exception when raise_exception then
     if sqlerrm <> 'INVOICE_CORRECTION_SCOPE_MISMATCH' then raise; end if;
   end;
-  update public.invoices set total_cents=12100,period_end=period_end+interval '1 day' where number='2031-000123';
+  update public.invoices set subtotal_cents=10000,total_cents=12100,period_end=period_end+interval '1 day' where number='2031-000123';
   begin
     perform public.queue_invoice_numbering_correction('94800000-0000-4000-8000-000000000003',expected,credit_no,replacement_no,threshold);
     raise exception 'accepted wrong period';
