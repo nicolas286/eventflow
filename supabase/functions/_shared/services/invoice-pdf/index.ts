@@ -1,6 +1,7 @@
 import { PDFDocument, StandardFonts } from "pdf-lib";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { createConsoleLogger } from "../../modules/logger/mod.ts";
+import { isTestInvoiceSeries } from "../invoice-test-mode.ts";
 const INVOICES_BUCKET = "invoices";
 function json(data: Record<string, unknown>, status: number) {
   return {
@@ -147,7 +148,7 @@ type InvoiceForPdf = {
   pdf_path: string | null;
 };
 
-async function buildPdfBytes(
+export async function buildPdfBytes(
   invoice: InvoiceForPdf,
 ): Promise<Uint8Array> {
   const pdf = await PDFDocument.create();
@@ -199,6 +200,7 @@ async function buildPdfBytes(
       string,
       unknown
     >;
+    correction?: { originalNumber?: string; creditNumber?: string };
   } | null;
 
   const billing = snapshot?.billing ??
@@ -264,17 +266,18 @@ async function buildPdfBytes(
   const number = invoice.number ??
     "-";
 
-  const issuedAt = isoDate(
-    invoice.issued_at,
-  );
+  const isReplacement = typeof snapshot?.correction?.originalNumber === "string" && /^[0-9]{4}-[0-9]{6}$/.test(snapshot.correction.originalNumber) && typeof snapshot.correction.creditNumber === "string" && /^NC-[0-9]{4}-[0-9]{6}$/.test(snapshot.correction.creditNumber);
+  const issuedAt = isReplacement && invoice.issued_at
+    ? new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Brussels", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(invoice.issued_at))
+    : isoDate(invoice.issued_at);
 
   const paidAt = isoDate(
     invoice.paid_at,
   );
 
-  const dueAt = isoDate(
-    invoice.due_at,
-  );
+  const dueAt = isReplacement && invoice.due_at
+    ? new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Brussels", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(invoice.due_at))
+    : isoDate(invoice.due_at);
 
   const paymentReference = String(
     invoice.payment_reference ?? `E-${number}`,
@@ -318,7 +321,7 @@ async function buildPdfBytes(
     margin;
 
   page.drawText(
-    "FACTURE",
+    isTestInvoiceSeries(invoice.number) ? "FACTURE DE TEST" : "FACTURE",
     {
       x: margin,
 
@@ -436,6 +439,12 @@ async function buildPdfBytes(
     },
   );
 
+  if (isReplacement) {
+    yLeft -= 16;
+    page.drawText(`Remplace la facture ${snapshot!.correction!.originalNumber}`, { x: margin, y: yLeft, size: 10, font });
+    yLeft -= 14;
+    page.drawText(`Annulée par ${snapshot!.correction!.creditNumber} (numérotation)`, { x: margin, y: yLeft, size: 10, font });
+  }
   yLeft -= 18;
 
   // ============================================================
@@ -998,82 +1007,87 @@ export async function generateInvoicePdf(
     );
   }
 
-  const accountingUpload = await admin.storage
-    .from(
-      INVOICES_BUCKET,
-    )
-    .upload(
-      accountingPath,
-      pdfBytes,
-      uploadOptions,
-    );
-
-  if (
-    accountingUpload.error &&
-    !force
-  ) {
-    const message = String(
-      accountingUpload.error.message ??
-        accountingUpload.error,
-    );
-
-    const alreadyExists = message
-      .toLowerCase()
-      .includes(
-        "already exists",
-      ) ||
-      message
-        .toLowerCase()
-        .includes(
-          "duplicate",
-        ) ||
-      message
-        .toLowerCase()
-        .includes(
-          "exists",
-        );
+  if (!isTestInvoiceSeries(invoice.number)) {
+    const accountingUpload = await admin.storage
+      .from(
+        INVOICES_BUCKET,
+      )
+      .upload(
+        accountingPath,
+        pdfBytes,
+        uploadOptions,
+      );
 
     if (
-      !alreadyExists
+      accountingUpload.error &&
+      !force
     ) {
-      logger.error(
-        "accounting_pdf_upload_failed",
+      const message = String(
+        accountingUpload.error.message ??
+          accountingUpload.error,
+      );
+
+      const alreadyExists = message
+        .toLowerCase()
+        .includes(
+          "already exists",
+        ) ||
+        message
+          .toLowerCase()
+          .includes(
+            "duplicate",
+          ) ||
+        message
+          .toLowerCase()
+          .includes(
+            "exists",
+          );
+
+      if (
+        !alreadyExists
+      ) {
+        logger.error(
+          "accounting_pdf_upload_failed",
+          {
+            invoiceId: invoice.id,
+
+            accountingPath,
+
+            message,
+          },
+        );
+
+        return json(
+          {
+            error: "UPLOAD_FAILED_ACCOUNTING",
+
+            details: message,
+          },
+          500,
+        );
+      }
+
+      logger.info(
+        "accounting_pdf_already_exists",
         {
           invoiceId: invoice.id,
 
           accountingPath,
-
-          message,
         },
       );
-
-      return json(
+    } else {
+      logger.info(
+        "accounting_pdf_uploaded",
         {
-          error: "UPLOAD_FAILED_ACCOUNTING",
+          invoiceId: invoice.id,
 
-          details: message,
+          accountingPath,
         },
-        500,
       );
     }
 
-    logger.info(
-      "accounting_pdf_already_exists",
-      {
-        invoiceId: invoice.id,
-
-        accountingPath,
-      },
-    );
   } else {
-    logger.info(
-      "accounting_pdf_uploaded",
-      {
-        invoiceId: invoice.id,
-
-        accountingPath,
-      },
-    );
+    logger.info("test_accounting_pdf_skipped", { invoiceId: invoice.id });
   }
 
   if (
